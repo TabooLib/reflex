@@ -34,6 +34,19 @@ object AsmSignature {
         finderCache.clear()
     }
 
+    fun evict(classLoaders: Set<ClassLoader>) {
+        if (classLoaders.isEmpty()) return
+        for ((k, list) in cacheMap.entries) {
+            if (list.any { it.referencesAnyLoader(classLoaders) }) {
+                cacheMap.remove(k, list)
+            }
+        }
+        finderCache.removeIf { key, list ->
+            LazyClass.objectReferencesAnyLoader(key.finder, classLoaders) ||
+                list?.any { it.referencesAnyLoader(classLoaders) } == true
+        }
+    }
+
     private fun parse(signature: String, classFinder: ClassAnalyser.ClassFinder?): List<LazyClass> {
         val list = ArrayList<LazyClass>()
         var dimensions = 0
@@ -63,7 +76,7 @@ object AsmSignature {
 
     private class SignatureCacheKey(
         private val signature: String,
-        private val finder: ClassAnalyser.ClassFinder,
+        val finder: ClassAnalyser.ClassFinder,
     ) {
 
         override fun equals(other: Any?): Boolean {

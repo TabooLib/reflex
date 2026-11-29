@@ -4,7 +4,9 @@ import org.tabooproject.reflex.serializer.BinaryReader
 import org.tabooproject.reflex.serializer.BinarySerializable
 import org.tabooproject.reflex.serializer.BinaryWriter
 import java.io.DataOutputStream
+import java.lang.reflect.Modifier
 import java.util.*
+import java.util.concurrent.ConcurrentHashMap
 import java.util.function.Supplier
 
 /**
@@ -33,15 +35,7 @@ open class LazyClass internal constructor(
     val isArray: Boolean
         get() = dimensions > 0
 
-    /**
-     * 类的实例
-     * 如果是数组类型，则创建一个多维数组实例
-     * 例如：
-     * dimensions = 1 时创建 new Type[0]
-     * dimensions = 2 时创建 new Type[0][0]
-     * dimensions = 3 时创建 new Type[0][0][0]
-     */
-    val instance by lazy {
+    private val instanceLazy = lazy {
         if (isArray) {
             // 递归创建多维数组
             fun createArray(componentType: Class<*>, dim: Int): Class<*> {
@@ -55,6 +49,36 @@ open class LazyClass internal constructor(
         } else {
             classGetter.get()
         }
+    }
+
+    /**
+     * 类的实例
+     * 如果是数组类型，则创建一个多维数组实例
+     * 例如：
+     * dimensions = 1 时创建 new Type[0]
+     * dimensions = 2 时创建 new Type[0][0]
+     * dimensions = 3 时创建 new Type[0][0][0]
+     */
+    val instance: Class<*>?
+        get() = instanceLazy.value
+
+    /**
+     * 判断当前 LazyClass 是否引用或捕获了目标类加载器（绝不触发未初始化的类加载）。
+     */
+    fun referencesAnyLoader(targetLoaders: Set<ClassLoader>): Boolean {
+        if (instanceLazy.isInitialized()) {
+            val cls = instanceLazy.value
+            if (cls != null && cls.classLoader in targetLoaders) {
+                return true
+            }
+        }
+        if (isInstant) {
+            val cls = classGetter.get()
+            if (cls != null && cls.classLoader in targetLoaders) {
+                return true
+            }
+        }
+        return objectReferencesAnyLoader(classGetter, targetLoaders)
     }
 
     /**
@@ -104,7 +128,6 @@ open class LazyClass internal constructor(
 
     companion object {
 
-        private data class CacheKey(val clazz: Class<*>, val dimensions: Int)
         private data class StringCacheKey(val source: String, val dimensions: Int, val isPrimitive: Boolean, val finder: IdentityKey<ClassAnalyser.ClassFinder>)
         private data class SupplierCacheKey(val source: String, val dimensions: Int, val isPrimitive: Boolean, val getter: IdentityKey<Supplier<Class<*>?>>)
 
@@ -122,7 +145,14 @@ open class LazyClass internal constructor(
             val finder: IdentityKey<ClassAnalyser.ClassFinder>,
         )
 
-        private val classCache = WeakCache<CacheKey, LazyClass>()
+        /** 按 Class 身份由 JVM ClassValue 持有，卸载 ClassLoader 时零强引用自动 GC。 */
+        @Volatile
+        private var classCache = newClassCache()
+
+        private fun newClassCache() = object : ClassValue<ConcurrentHashMap<Int, LazyClass>>() {
+            override fun computeValue(type: Class<*>): ConcurrentHashMap<Int, LazyClass> = ConcurrentHashMap()
+        }
+
         private val stringCache = WeakCache<StringCacheKey, LazyClass>()
         private val supplierCache = WeakCache<SupplierCacheKey, LazyClass>()
 
@@ -148,8 +178,7 @@ open class LazyClass internal constructor(
          * @return LazyClass 实例
          */
         fun of(clazz: Class<*>, dimensions: Int = clazz.getArrayDimensions()): LazyClass {
-            val key = CacheKey(clazz, dimensions)
-            return classCache.computeIfAbsent(key) {
+            return classCache.get(clazz).computeIfAbsent(dimensions) {
                 LazyClass(clazz.name, dimensions, isInstant = true, clazz.isPrimitive, { clazz })
             }
         }
@@ -250,13 +279,56 @@ open class LazyClass internal constructor(
         }
 
         fun clearCaches() {
-            classCache.clear()
+            classCache = newClassCache()
             stringCache.clear()
             supplierCache.clear()
             clearDeserializeCaches()
         }
 
-        private class IdentityKey<T : Any>(private val value: T) {
+        /**
+         * 精确驱逐引用或捕获了指定类加载器的 LazyClass 缓存条目。
+         */
+        fun evict(classLoaders: Set<ClassLoader>) {
+            if (classLoaders.isEmpty()) return
+            stringCache.removeIf { k, v ->
+                objectReferencesAnyLoader(k.finder.value, classLoaders) || v?.referencesAnyLoader(classLoaders) == true
+            }
+            supplierCache.removeIf { k, v ->
+                objectReferencesAnyLoader(k.getter.value, classLoaders) || v?.referencesAnyLoader(classLoaders) == true
+            }
+            deserializeCache.removeIf { k, v ->
+                objectReferencesAnyLoader(k.finder.value, classLoaders) || v?.referencesAnyLoader(classLoaders) == true
+            }
+            deserializeAnnotatedCache.removeIf { k, v ->
+                objectReferencesAnyLoader(k.finder.value, classLoaders) || v?.referencesAnyLoader(classLoaders) == true
+            }
+        }
+
+        internal fun objectReferencesAnyLoader(obj: Any?, targetLoaders: Set<ClassLoader>, depth: Int = 0): Boolean {
+            if (obj == null || depth > 3) return false
+            if (obj is ClassLoader) return obj in targetLoaders
+            if (obj is Class<*>) return obj.classLoader in targetLoaders
+            if (obj is String || obj is Number || obj is Boolean || obj is Char) return false
+            if (obj.javaClass.classLoader in targetLoaders) return true
+            var c: Class<*>? = obj.javaClass
+            while (c != null && c != Any::class.java) {
+                for (f in c.declaredFields) {
+                    if (Modifier.isStatic(f.modifiers) || f.type.isPrimitive) continue
+                    try {
+                        f.isAccessible = true
+                        val fv = f.get(obj) ?: continue
+                        if (fv !== obj && objectReferencesAnyLoader(fv, targetLoaders, depth + 1)) {
+                            return true
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
+                c = c.superclass
+            }
+            return false
+        }
+
+        private class IdentityKey<T : Any>(val value: T) {
 
             override fun equals(other: Any?): Boolean {
                 return other is IdentityKey<*> && value === other.value

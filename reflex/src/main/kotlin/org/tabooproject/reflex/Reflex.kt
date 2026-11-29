@@ -1,6 +1,8 @@
 package org.tabooproject.reflex
 
 import org.tabooproject.reflex.asm.AsmSignature
+import java.util.Collections
+import java.util.IdentityHashMap
 
 @Suppress("UNCHECKED_CAST")
 class Reflex {
@@ -177,7 +179,26 @@ class Reflex {
             ReflexClass.clearReflexClassCache()
             LazyClass.clearCaches()
             AsmSignature.clearCache()
-            LazyEnum.map.clear()
+            LazyEnum.clearCache()
+        }
+
+        /**
+         * 精确驱逐指定类加载器在 Reflex 全局缓存与 remapper 中残留的条目（完整保留其他活跃类加载器的缓存）。
+         * 供多插件共享运行时在插件卸载或热重载时调用。
+         */
+        @JvmStatic
+        fun evict(vararg classLoaders: ClassLoader) {
+            if (classLoaders.isEmpty()) return
+            val targets = Collections.newSetFromMap(IdentityHashMap<ClassLoader, Boolean>())
+            for (cl in classLoaders) {
+                targets.add(cl)
+            }
+            ReflexClass.evict(targets)
+            LazyClass.evict(targets)
+            AsmSignature.evict(targets)
+            synchronized(remapper) {
+                remapper.removeIf { it.javaClass.classLoader in targets }
+            }
         }
     }
 }

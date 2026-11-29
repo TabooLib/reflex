@@ -61,7 +61,12 @@ object ClassAnalyser {
     }
 
     fun analyseByASM(clazz: Class<*>): JavaClassStructure {
-        return analyseByASM(clazz) { Class.forName(it) }
+        val loader = clazz.classLoader
+        return if (loader != null) {
+            analyseByASM(clazz) { Class.forName(it, false, loader) }
+        } else {
+            analyseByASM(clazz) { Class.forName(it) }
+        }
     }
 
     @Suppress("FoldInitializerAndIfToElvis")

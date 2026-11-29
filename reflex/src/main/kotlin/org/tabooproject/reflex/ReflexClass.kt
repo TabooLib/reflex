@@ -358,9 +358,19 @@ class ReflexClass(val structure: ClassStructure, val mode: AnalyseMode) : Binary
         val reflexClassCacheMap = ConcurrentHashMap<String, ReflexClass>()
 
         /**
-         * 实际使用的反射类缓存。
-         * 弱引用持有：无外部强引用时可被 GC 回收，活跃对象由调用方强引用持有；
-         * LRU 强引用保护热点条目，避免热类被反复回收后重新分析（ASM 解析有 CPU 开销）。
+         * 基于 Class 身份的 JDK 原生 ClassValue 缓存：
+         * - 同一类名在不同 ClassLoader 下严格隔离，绝不跨插件串染；
+         * - 零强引用指向 Class / ClassLoader，插件卸载时自动随 Class 被 GC 回收。
+         */
+        @Volatile
+        private var classValueCache = newClassValueCache()
+
+        private fun newClassValueCache() = object : ClassValue<ConcurrentHashMap<AnalyseMode, ReflexClass>>() {
+            override fun computeValue(type: Class<*>): ConcurrentHashMap<AnalyseMode, ReflexClass> = ConcurrentHashMap()
+        }
+
+        /**
+         * 仅用于无 Class 实例的 {@code of(LazyClass, InputStream, true)} 重载缓存。
          */
         private val reflexClassCache = WeakCache<String, ReflexClass>()
 
@@ -380,9 +390,8 @@ class ReflexClass(val structure: ClassStructure, val mode: AnalyseMode) : Binary
             if (!saving) {
                 return ReflexClass(ClassAnalyser.analyse(clazz, mode), mode)
             }
-            // 命中则直接返回；未命中时把分析动作放进 computeIfAbsent，
-            // 使并发场景下同一类只执行一次 ASM/反射分析，避免重复开销
-            return reflexClassCache.computeIfAbsent(clazz.name) {
+            val byMode = classValueCache.get(clazz)
+            return byMode[mode] ?: byMode.computeIfAbsent(mode) {
                 ReflexClass(ClassAnalyser.analyse(clazz, mode), mode)
             }
         }
@@ -410,8 +419,25 @@ class ReflexClass(val structure: ClassStructure, val mode: AnalyseMode) : Binary
          */
         @JvmStatic
         fun clearReflexClassCache() {
+            classValueCache = newClassValueCache()
             reflexClassCache.clear()
             reflexClassCacheMap.clear()
+        }
+
+        internal fun evict(classLoaders: Set<ClassLoader>) {
+            if (classLoaders.isEmpty()) return
+            reflexClassCache.removeIf { _, v -> v != null && matchesAnyLoader(v, classLoaders) }
+            for ((k, v) in reflexClassCacheMap.entries) {
+                if (matchesAnyLoader(v, classLoaders)) {
+                    reflexClassCacheMap.remove(k, v)
+                }
+            }
+        }
+
+        private fun matchesAnyLoader(rc: ReflexClass, classLoaders: Set<ClassLoader>): Boolean {
+            if (rc.structure.owner.referencesAnyLoader(classLoaders)) return true
+            val inst = rc.singletonInstance
+            return inst != null && inst.javaClass.classLoader in classLoaders
         }
     }
 }

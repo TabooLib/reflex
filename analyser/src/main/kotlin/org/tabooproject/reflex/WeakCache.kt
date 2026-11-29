@@ -116,6 +116,30 @@ class WeakCache<K, V : Any>(
     }
 
     /**
+     * 按条件精确驱逐缓存条目（先清理主表再清理强引用 LRU，避免并发 get 回填）。
+     */
+    fun removeIf(predicate: (K, V?) -> Boolean) {
+        drainQueue()
+        for ((key, ref) in map.entries) {
+            val value = ref.get()
+            if (value == null || predicate(key, value)) {
+                map.remove(key, ref)
+            }
+        }
+        lru?.let { l ->
+            synchronized(l) {
+                val it = l.entries.iterator()
+                while (it.hasNext()) {
+                    val entry = it.next()
+                    if (predicate(entry.key, entry.value)) {
+                        it.remove()
+                    }
+                }
+            }
+        }
+    }
+
+    /**
      * 当前条目数（含已失效但未清理的）。
      */
     fun size(): Int {
