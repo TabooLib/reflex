@@ -57,8 +57,7 @@ abstract class JavaClassMethod(name: String, owner: LazyClass) : ClassMethod(nam
                     optimizedInvoker.invoke(src)
                 }
                 else -> {
-                    val boundHandle = optimizedInvoker.bindTo(src)
-                    boundHandle.invoke(values as Array<Any?>)
+                    optimizedInvoker.invoke(src, values)
                 }
             }
         } catch (ex: ClassCastException) {
