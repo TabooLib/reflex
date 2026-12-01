@@ -1,8 +1,11 @@
 package org.tabooproject.reflex
 
 import org.junit.jupiter.api.Test
+import org.tabooproject.reflex.Reflex.Companion.getPropertyOrNull
+import org.tabooproject.reflex.Reflex.Companion.invokeMethodOrNull
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 import kotlin.time.ExperimentalTime
 import kotlin.time.measureTime
 
@@ -10,13 +13,37 @@ class InvokeMethodTest {
 
     object Obj {
 
+        @JvmStatic
+        private val staticSecret = "top-secret"
+
+        @JvmStatic
+        fun staticEcho(v: String): String = "echo:$v"
+
         fun func(): String {
             return "ok"
         }
     }
 
+    class Box(val inner: Counter?)
+
     class Counter(private var n: Int) {
         fun add(delta: Int, label: String?): String = "${label}:${(n + delta).also { n = it }}"
+    }
+
+    @Test
+    fun testOrNullExtensions() {
+        val box = Box(Counter(5))
+        assertEquals(5, box.getPropertyOrNull<Int>("inner/n", remap = false))
+        assertNull(box.getPropertyOrNull<Any>("missing", remap = false))
+        assertNull(box.getPropertyOrNull<Any>("inner/missing", remap = false))
+        assertNull(Box(null).getPropertyOrNull<Any>("inner/n", remap = false))
+        assertEquals("top-secret", Obj::class.java.getPropertyOrNull<String>("staticSecret", isStatic = true, remap = false))
+        assertNull(Obj::class.java.getPropertyOrNull<String>("noSuchStatic", isStatic = true, remap = false))
+
+        assertEquals("hit:8", Counter(5).invokeMethodOrNull<String>("add", 3, "hit", remap = false))
+        assertNull(Counter(5).invokeMethodOrNull<String>("noSuchMethod", 3, "hit", remap = false))
+        assertEquals("echo:hi", Obj::class.java.invokeMethodOrNull<String>("staticEcho", "hi", isStatic = true, remap = false))
+        assertNull(Obj::class.java.invokeMethodOrNull<String>("noSuchStatic", "hi", isStatic = true, remap = false))
     }
 
     @Test

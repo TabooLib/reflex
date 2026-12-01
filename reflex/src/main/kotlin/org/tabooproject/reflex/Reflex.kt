@@ -73,6 +73,30 @@ class Reflex {
         }
 
         /**
+         * 执行方法（静默版本：方法不存在时返回 null，不抛异常）
+         * @param name 方法名称
+         * @param parameter 方法参数
+         * @param isStatic 是否为静态方法
+         * @param findToParent 是否查找父类方法
+         * @param remap 是否应用重映射
+         * @param mode 分析模式
+         */
+        fun <T> Any.invokeMethodOrNull(
+            name: String,
+            vararg parameter: Any?,
+            isStatic: Boolean = false,
+            findToParent: Boolean = true,
+            remap: Boolean = true,
+            mode: AnalyseMode = AnalyseMode.default
+        ): T? {
+            return if (isStatic && this is Class<*>) {
+                ReflexClass.of(this, mode).getMethodSilently(name, findToParent, remap, *parameter)?.invokeStatic(*parameter) as T?
+            } else {
+                ReflexClass.of(javaClass, mode).getMethodSilently(name, findToParent, remap, *parameter)?.invoke(this, *parameter) as T?
+            }
+        }
+
+        /**
          * 获取字段
          * 为 Java 调用提供便利，不查父类，不重映射
          */
@@ -101,6 +125,30 @@ class Reflex {
                 _get<Any>(left, isStatic, findToParent, remap, mode)?.getProperty(right, isStatic, findToParent, remap, mode)
             } else {
                 _get(path, isStatic, findToParent, remap, mode)
+            }
+        }
+
+        /**
+         * 获取字段（静默版本：路径中任意字段不存在时返回 null，不抛异常）
+         * @param path 字段名称，使用 "/" 符号进行递归获取
+         * @param isStatic 是否为静态字段
+         * @param findToParent 是否查找父类字段
+         * @param remap 是否应用重映射
+         * @param mode 分析模式
+         */
+        fun <T> Any.getPropertyOrNull(
+            path: String,
+            isStatic: Boolean = false,
+            findToParent: Boolean = true,
+            remap: Boolean = true,
+            mode: AnalyseMode = AnalyseMode.default
+        ): T? {
+            return if (path.contains('/')) {
+                val left = path.substringBefore('/')
+                val right = path.substringAfter('/')
+                _getOrNull<Any>(left, isStatic, findToParent, remap, mode)?.getPropertyOrNull(right, isStatic, findToParent, remap, mode)
+            } else {
+                _getOrNull(path, isStatic, findToParent, remap, mode)
             }
         }
 
@@ -149,6 +197,20 @@ class Reflex {
                 ReflexClass.of(this, mode).getField(name, findToParent, remap).get() as T?
             } else {
                 ReflexClass.of(javaClass, mode).getField(name, findToParent, remap).get(this) as T?
+            }
+        }
+
+        private fun <T> Any._getOrNull(
+            name: String,
+            isStatic: Boolean = false,
+            findToParent: Boolean = true,
+            remap: Boolean = true,
+            mode: AnalyseMode = AnalyseMode.default
+        ): T? {
+            return if (isStatic && this is Class<*>) {
+                ReflexClass.of(this, mode).getFieldSilently(name, findToParent, remap)?.get() as T?
+            } else {
+                ReflexClass.of(javaClass, mode).getFieldSilently(name, findToParent, remap)?.get(this) as T?
             }
         }
 
