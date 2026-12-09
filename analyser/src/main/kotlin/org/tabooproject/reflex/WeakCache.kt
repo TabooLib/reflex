@@ -116,14 +116,21 @@ class WeakCache<K, V : Any>(
     }
 
     /**
-     * 按条件精确驱逐缓存条目（先清理主表再清理强引用 LRU，避免并发 get 回填）。
+     * 按条件精确驱逐缓存条目（先清理主表再清理强引用 LRU，避免并发 get 回填与对存活条目的二次判定）。
      */
     fun removeIf(predicate: (K, V?) -> Boolean) {
         drainQueue()
+        var removedKeys: HashSet<K>? = null
         for ((key, ref) in map.entries) {
             val value = ref.get()
             if (value == null || predicate(key, value)) {
                 map.remove(key, ref)
+                if (lru != null) {
+                    if (removedKeys == null) {
+                        removedKeys = HashSet()
+                    }
+                    removedKeys.add(key)
+                }
             }
         }
         lru?.let { l ->
@@ -131,7 +138,8 @@ class WeakCache<K, V : Any>(
                 val it = l.entries.iterator()
                 while (it.hasNext()) {
                     val entry = it.next()
-                    if (predicate(entry.key, entry.value)) {
+                    val key = entry.key
+                    if ((removedKeys != null && key in removedKeys) || (!map.containsKey(key) && predicate(key, entry.value))) {
                         it.remove()
                     }
                 }

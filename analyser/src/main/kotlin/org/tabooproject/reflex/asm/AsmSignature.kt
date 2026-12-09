@@ -36,14 +36,19 @@ object AsmSignature {
 
     fun evict(classLoaders: Set<ClassLoader>) {
         if (classLoaders.isEmpty()) return
+        evict(LazyClass.EvictContext(classLoaders))
+    }
+
+    fun evict(ctx: LazyClass.EvictContext) {
+        if (ctx.targetLoaders.isEmpty()) return
         for ((k, list) in cacheMap.entries) {
-            if (list.any { it.referencesAnyLoader(classLoaders) }) {
+            if (list.any { it.referencesAnyLoader(ctx) }) {
                 cacheMap.remove(k, list)
             }
         }
         finderCache.removeIf { key, list ->
-            LazyClass.objectReferencesAnyLoader(key.finder, classLoaders) ||
-                list?.any { it.referencesAnyLoader(classLoaders) } == true
+            ctx.matches(key.finder) ||
+                list?.any { it.referencesAnyLoader(ctx) } == true
         }
     }
 
@@ -59,7 +64,7 @@ object AsmSignature {
 
             override fun visitBaseType(descriptor: Char) {
                 super.visitBaseType(descriptor)
-                list.add(LazyClass.of(descriptor.toString(), dimensions, isPrimitive = true) { Reflection.getPrimitiveType(descriptor) })
+                list.add(LazyClass.ofPrimitive(descriptor, dimensions))
             }
 
             override fun visitArrayType(): SignatureVisitor {

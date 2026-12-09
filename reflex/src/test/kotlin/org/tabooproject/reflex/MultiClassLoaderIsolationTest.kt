@@ -12,6 +12,9 @@ import java.net.URLClassLoader
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
+import java.util.function.Supplier
 import javax.tools.ToolProvider
 
 class MultiClassLoaderIsolationTest {
@@ -139,6 +142,160 @@ class MultiClassLoaderIsolationTest {
             return WeakReference(loaderA)
         } finally {
             loaderA.close()
+        }
+    }
+
+    private class CyclicWrapper(
+        val ref: WeakReference<ClassLoader>?,
+        val atomicRef: AtomicReference<ClassLoader>?,
+        val jdkBag: ConcurrentHashMap<String, StringBuilder>,
+        var self: CyclicWrapper? = null,
+    )
+
+    @Test
+    fun testEvictPrecisionWithWeakRefCycleAndJdkFields() {
+        val loaderA = URLClassLoader(emptyArray(), null)
+        val loaderB = URLClassLoader(emptyArray(), null)
+        try {
+            val jdkBagA = ConcurrentHashMap<String, StringBuilder>().apply { put("k", StringBuilder("a")) }
+            val jdkBagB = ConcurrentHashMap<String, StringBuilder>().apply { put("k", StringBuilder("b")) }
+
+            val wrapA1 = CyclicWrapper(WeakReference(loaderA), null, jdkBagA).apply { self = this }
+            val wrapA2 = CyclicWrapper(null, AtomicReference(loaderA), jdkBagA).apply { self = this }
+            val wrapB = CyclicWrapper(WeakReference(loaderB), AtomicReference(loaderB), jdkBagB).apply { self = this }
+
+            val finderA1 = ClassAnalyser.ClassFinder {
+                val cl = wrapA1.ref?.get() ?: throw ClassNotFoundException(it)
+                Class.forName(it, false, cl)
+            }
+            val finderA2 = ClassAnalyser.ClassFinder {
+                val cl = wrapA2.atomicRef?.get() ?: throw ClassNotFoundException(it)
+                Class.forName(it, false, cl)
+            }
+            val finderB = ClassAnalyser.ClassFinder {
+                val cl = wrapB.ref?.get() ?: throw ClassNotFoundException(it)
+                Class.forName(it, false, cl)
+            }
+            val boundA = ClassAnalyser.ClassFinder.of(loaderA)
+            assertSame(boundA, ClassAnalyser.ClassFinder.of(loaderA))
+            val boundB = ClassAnalyser.ClassFinder.of(loaderB)
+
+            val lazyA1 = LazyClass.of("demo.A1", classFinder = finderA1)
+            val lazyA2 = LazyClass.of("demo.A2", classFinder = finderA2)
+            val lazyBoundA = LazyClass.of("demo.BoundA", classFinder = boundA)
+            val lazyB = LazyClass.of("demo.B", classFinder = finderB)
+            val lazyBoundB = LazyClass.of("demo.BoundB", classFinder = boundB)
+            val supplierA = Supplier<Class<*>?> { wrapA1.self?.ref?.get()?.loadClass("demo.SupA") }
+            val supplierB = Supplier<Class<*>?> { wrapB.self?.ref?.get()?.loadClass("demo.SupB") }
+            val lazySupA = LazyClass.of("demo.SupA", getter = supplierA)
+            val lazySupB = LazyClass.of("demo.SupB", getter = supplierB)
+
+            Reflex.evict(loaderA)
+
+            assertNotSame(lazyA1, LazyClass.of("demo.A1", classFinder = finderA1))
+            assertNotSame(lazyA2, LazyClass.of("demo.A2", classFinder = finderA2))
+            assertNotSame(lazyBoundA, LazyClass.of("demo.BoundA", classFinder = boundA))
+            assertNotSame(lazySupA, LazyClass.of("demo.SupA", getter = supplierA))
+
+            assertSame(lazyB, LazyClass.of("demo.B", classFinder = finderB))
+            assertSame(lazyBoundB, LazyClass.of("demo.BoundB", classFinder = boundB))
+            assertSame(lazySupB, LazyClass.of("demo.SupB", getter = supplierB))
+
+            Reflex.evict(loaderA, loaderB)
+        } finally {
+            loaderA.close()
+            loaderB.close()
+        }
+    }
+
+    @Test
+    fun testPrimitiveSignatureReusedWithoutPollutingSupplierCache() {
+        val loader = URLClassLoader(emptyArray(), null)
+        try {
+            val finder = ClassAnalyser.ClassFinder.of(loader)
+            val supplierCacheField = LazyClass::class.java.getDeclaredField("supplierCache")
+            supplierCacheField.isAccessible = true
+            val supplierCache = supplierCacheField.get(null) as WeakCache<*, *>
+            val beforeSize = supplierCache.size()
+
+            val parsed = AsmSignature.signatureToClass("(IZJDFSB[I)V", finder)
+            assertEquals(8, parsed.size)
+            assertEquals("I", parsed[0].name)
+            assertTrue(parsed[0].isPrimitive)
+            assertSame(Integer.TYPE, parsed[0].instance)
+            assertEquals("I", parsed[7].name)
+            assertEquals(1, parsed[7].dimensions)
+            assertSame(IntArray::class.java, parsed[7].instance)
+
+            // 多次解析含基本类型的不同签名，复用同一静态实例且 supplierCache 应零增长
+            for (i in 0 until 200) {
+                val next = AsmSignature.signatureToClass("(IZJLjava/lang/String;Ldemo/T$i;)V", finder)
+                assertSame(parsed[0], next[0])
+            }
+            assertEquals(beforeSize, supplierCache.size(), "基本类型签名不应污染 LazyClass.supplierCache")
+
+            Reflex.evict(loader)
+        } finally {
+            loader.close()
+        }
+    }
+
+    @Test
+    fun testEvictPerformanceUnderHeavyJdkNestedCache() {
+        val loaderA = URLClassLoader(emptyArray(), null)
+        val loaderB = URLClassLoader(emptyArray(), null)
+        try {
+            val jdkHeavyA = CyclicWrapper(WeakReference(loaderA), null, ConcurrentHashMap<String, StringBuilder>().apply {
+                put("sb", StringBuilder("heavy-a"))
+            })
+            val jdkHeavyB = CyclicWrapper(WeakReference(loaderB), null, ConcurrentHashMap<String, StringBuilder>().apply {
+                put("sb", StringBuilder("heavy-b"))
+            })
+            val finderA = ClassAnalyser.ClassFinder {
+                val cl = jdkHeavyA.ref?.get() ?: throw ClassNotFoundException(it)
+                Class.forName(it, false, cl)
+            }
+            val finderB = ClassAnalyser.ClassFinder {
+                val cl = jdkHeavyB.ref?.get() ?: throw ClassNotFoundException(it)
+                Class.forName(it, false, cl)
+            }
+
+            // 模拟多插件共享运行时下的万级缓存条目（含大量携带 JDK 内部对象的独立 Supplier）
+            val keepRefs = ArrayList<Any>(10200)
+            for (i in 0 until 5000) {
+                keepRefs.add(LazyClass.of("demo.Keep$i", classFinder = finderB))
+                keepRefs.add(AsmSignature.signatureToClass("(IZLdemo/Keep$i;)V", finderB))
+            }
+            for (i in 0 until 200) {
+                val perEntryBag = StringBuilder("entry-$i")
+                keepRefs.add(LazyClass.of("demo.SupKeep$i", getter = Supplier {
+                    if (perEntryBag.isEmpty()) null else jdkHeavyB.ref?.get()?.loadClass("demo.SupKeep$i")
+                }))
+            }
+            val victimLazy = LazyClass.of("demo.Victim", classFinder = finderA)
+            val victimSig = AsmSignature.signatureToClass("(ILdemo/Victim;)V", finderA)
+            val survivorLazy = LazyClass.of("demo.Keep0", classFinder = finderB)
+
+            // 预热一次无关 evict 后测量正式驱逐耗时
+            val dummyLoader = URLClassLoader(emptyArray(), null)
+            Reflex.evict(dummyLoader)
+            dummyLoader.close()
+
+            val startNs = System.nanoTime()
+            Reflex.evict(loaderA)
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0
+            println("Reflex.evict(loaderA) over 10k+ entries elapsed: ${"%.3f".format(elapsedMs)} ms")
+
+            assertNotSame(victimLazy, LazyClass.of("demo.Victim", classFinder = finderA))
+            assertNotSame(victimSig, AsmSignature.signatureToClass("(ILdemo/Victim;)V", finderA))
+            assertSame(survivorLazy, LazyClass.of("demo.Keep0", classFinder = finderB))
+            assertTrue(elapsedMs < 200.0, "Reflex.evict 耗时异常偏高: ${elapsedMs}ms")
+
+            Reflex.evict(loaderA, loaderB)
+            keepRefs.clear()
+        } finally {
+            loaderA.close()
+            loaderB.close()
         }
     }
 }

@@ -8,6 +8,9 @@ import org.tabooproject.reflex.reflection.InstantClassConstructor
 import org.tabooproject.reflex.reflection.InstantClassField
 import org.tabooproject.reflex.reflection.InstantClassMethod
 import java.io.InputStream
+import java.lang.ref.WeakReference
+import java.util.Collections
+import java.util.WeakHashMap
 
 /**
  * @author 坏黑
@@ -61,12 +64,7 @@ object ClassAnalyser {
     }
 
     fun analyseByASM(clazz: Class<*>): JavaClassStructure {
-        val loader = clazz.classLoader
-        return if (loader != null) {
-            analyseByASM(clazz) { Class.forName(it, false, loader) }
-        } else {
-            analyseByASM(clazz) { Class.forName(it) }
-        }
+        return analyseByASM(clazz, ClassFinder.of(clazz.classLoader))
     }
 
     @Suppress("FoldInitializerAndIfToElvis")
@@ -98,13 +96,68 @@ object ClassAnalyser {
         )
     }
 
+    /**
+     * 显式绑定单个 [ClassLoader] 的查找器标记，使 [LazyClass.EvictContext] 无需反射即可 O(1) 判断归属。
+     */
+    internal interface ClassLoaderBound {
+
+        val boundClassLoader: ClassLoader?
+    }
+
     fun interface ClassFinder {
 
         fun findClass(name: String): Class<*>?
 
         companion object {
 
-            val default = ClassFinder { Class.forName(it.replace('/', '.')) }
+            val default: ClassFinder = DefaultClassFinder
+
+            private val loaderFinders = Collections.synchronizedMap(WeakHashMap<ClassLoader, ClassFinder>())
+
+            /**
+             * 返回按 [classLoader] 复用的弱引用 [ClassFinder]：
+             * - 同一 [ClassLoader] 共享同一个实例，显著提升 [LazyClass] 与 [org.tabooproject.reflex.asm.AsmSignature] 缓存命中率；
+             * - 内部仅持有 [WeakReference]，不阻碍类加载器卸载与 GC。
+             */
+            @JvmStatic
+            fun of(classLoader: ClassLoader?): ClassFinder {
+                if (classLoader == null) return default
+                synchronized(loaderFinders) {
+                    return loaderFinders.getOrPut(classLoader) { WeakClassLoaderFinder(classLoader) }
+                }
+            }
+
+            internal fun evict(classLoaders: Set<ClassLoader>) {
+                if (classLoaders.isEmpty()) return
+                synchronized(loaderFinders) {
+                    for (cl in classLoaders) {
+                        loaderFinders.remove(cl)
+                    }
+                }
+            }
+        }
+    }
+
+    private object DefaultClassFinder : ClassFinder, ClassLoaderBound {
+
+        override val boundClassLoader: ClassLoader?
+            get() = null
+
+        override fun findClass(name: String): Class<*>? {
+            return Class.forName(name.replace('/', '.'))
+        }
+    }
+
+    private class WeakClassLoaderFinder(loader: ClassLoader) : ClassFinder, ClassLoaderBound {
+
+        private val loaderRef = WeakReference(loader)
+
+        override val boundClassLoader: ClassLoader?
+            get() = loaderRef.get()
+
+        override fun findClass(name: String): Class<*>? {
+            val cl = loaderRef.get() ?: throw ClassNotFoundException(name)
+            return Class.forName(name.replace('/', '.'), false, cl)
         }
     }
 }

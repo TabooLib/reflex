@@ -255,9 +255,10 @@ class Reflex {
             for (cl in classLoaders) {
                 targets.add(cl)
             }
-            ReflexClass.evict(targets)
-            LazyClass.evict(targets)
-            AsmSignature.evict(targets)
+            val ctx = LazyClass.EvictContext(targets)
+            ReflexClass.evict(ctx)
+            LazyClass.evict(ctx)
+            AsmSignature.evict(ctx)
             synchronized(remapper) {
                 remapper.removeIf { it.javaClass.classLoader in targets }
             }

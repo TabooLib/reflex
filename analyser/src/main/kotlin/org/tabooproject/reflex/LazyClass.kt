@@ -4,10 +4,21 @@ import org.tabooproject.reflex.serializer.BinaryReader
 import org.tabooproject.reflex.serializer.BinarySerializable
 import org.tabooproject.reflex.serializer.BinaryWriter
 import java.io.DataOutputStream
+import java.io.File
+import java.lang.invoke.MethodHandle
+import java.lang.invoke.MethodHandles
+import java.lang.invoke.MethodType
+import java.lang.ref.Reference
+import java.lang.reflect.AccessibleObject
+import java.lang.reflect.Field
 import java.lang.reflect.Modifier
+import java.net.URI
+import java.net.URL
 import java.util.*
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 import java.util.function.Supplier
+import java.util.regex.Pattern
 
 /**
  * 一个懒加载的类
@@ -63,22 +74,42 @@ open class LazyClass internal constructor(
         get() = instanceLazy.value
 
     /**
+     * 构造期绑定的 [ClassAnalyser.ClassFinder]（存在时驱逐无需再反射扫描匿名 [classGetter] lambda）。
+     */
+    @Volatile
+    internal var ownerFinder: ClassAnalyser.ClassFinder? = null
+
+    /**
      * 判断当前 LazyClass 是否引用或捕获了目标类加载器（绝不触发未初始化的类加载）。
      */
     fun referencesAnyLoader(targetLoaders: Set<ClassLoader>): Boolean {
-        if (instanceLazy.isInitialized()) {
-            val cls = instanceLazy.value
-            if (cls != null && cls.classLoader in targetLoaders) {
-                return true
-            }
+        if (targetLoaders.isEmpty()) return false
+        return referencesAnyLoader(EvictContext(targetLoaders))
+    }
+
+    /**
+     * 使用共享 [EvictContext] 判断当前 LazyClass 是否引用或捕获了目标类加载器。
+     */
+    fun referencesAnyLoader(ctx: EvictContext): Boolean {
+        if (isPrimitive) return false
+        if (resolvedInstanceReferencesAnyLoader(ctx.targetLoaders)) {
+            return true
         }
         if (isInstant) {
             val cls = classGetter.get()
-            if (cls != null && cls.classLoader in targetLoaders) {
-                return true
-            }
+            return cls != null && cls.classLoader in ctx.targetLoaders
         }
-        return objectReferencesAnyLoader(classGetter, targetLoaders)
+        val finder = ownerFinder
+        if (finder != null) {
+            return ctx.matches(finder)
+        }
+        return ctx.matches(classGetter)
+    }
+
+    internal fun resolvedInstanceReferencesAnyLoader(targetLoaders: Set<ClassLoader>): Boolean {
+        if (!instanceLazy.isInitialized()) return false
+        val cls = instanceLazy.value ?: return false
+        return cls.classLoader in targetLoaders
     }
 
     /**
@@ -156,6 +187,20 @@ open class LazyClass internal constructor(
         private val stringCache = WeakCache<StringCacheKey, LazyClass>()
         private val supplierCache = WeakCache<SupplierCacheKey, LazyClass>()
 
+        /** 基本类型签名专用缓存（按 descriptor + dimensions 复用，绝不污染 supplierCache，且属于引导类加载器无需 evict）。 */
+        private val primitiveSuppliers: Map<Char, Supplier<Class<*>?>> = mapOf(
+            'B' to Supplier { java.lang.Byte.TYPE },
+            'C' to Supplier { Character.TYPE },
+            'D' to Supplier { java.lang.Double.TYPE },
+            'F' to Supplier { java.lang.Float.TYPE },
+            'I' to Supplier { Integer.TYPE },
+            'J' to Supplier { java.lang.Long.TYPE },
+            'S' to Supplier { java.lang.Short.TYPE },
+            'V' to Supplier { Void.TYPE },
+            'Z' to Supplier { java.lang.Boolean.TYPE },
+        )
+        private val primitiveCache = ConcurrentHashMap<Long, LazyClass>()
+
         /**
          * 反序列化专用缓存（type 1，无注解的 LazyClass）
          * 同一个类名在反序列化时只创建一个实例，避免大量重复对象。
@@ -194,7 +239,21 @@ open class LazyClass internal constructor(
             val finder = classFinder ?: ClassAnalyser.ClassFinder.default
             val key = StringCacheKey(source, dimensions, isPrimitive, IdentityKey(finder))
             return stringCache.computeIfAbsent(key) {
-                LazyClass(source, dimensions, isInstant = false, isPrimitive, { finder.findClass(source.replace('/', '.')) })
+                LazyClass(source, dimensions, isInstant = false, isPrimitive, { finder.findClass(source.replace('/', '.')) }).apply {
+                    ownerFinder = finder
+                }
+            }
+        }
+
+        /**
+         * 返回基本类型描述符（B/C/D/F/I/J/S/V/Z）对应的静态复用 [LazyClass]。
+         * 避免签名解析时为每个基本类型分配新匿名 lambda 并污染 [supplierCache]。
+         */
+        internal fun ofPrimitive(descriptor: Char, dimensions: Int = 0): LazyClass {
+            val key = (descriptor.code.toLong() shl 32) or (dimensions.toLong() and 0xFFFFFFFFL)
+            return primitiveCache.computeIfAbsent(key) {
+                val supplier: Supplier<Class<*>?> = primitiveSuppliers[descriptor] ?: Supplier { Reflection.getPrimitiveType(descriptor) }
+                LazyClass(descriptor.toString(), dimensions, isInstant = false, isPrimitive = true, classGetter = supplier)
             }
         }
 
@@ -232,7 +291,9 @@ open class LazyClass internal constructor(
                     // type 1 无额外数据，缓存命中时 reader 位置已正确，零跳过开销
                     val key = DeserializeCacheKey(name, simpleName, dimensions, isInstant, isPrimitive, IdentityKey(finder))
                     return deserializeCache.computeIfAbsent(key) {
-                        LazyClass(name, dimensions, isInstant, isPrimitive, classGetter, name, simpleName)
+                        LazyClass(name, dimensions, isInstant, isPrimitive, classGetter, name, simpleName).apply {
+                            ownerFinder = finder
+                        }
                     }
                 }
                 2 -> {
@@ -242,11 +303,15 @@ open class LazyClass internal constructor(
                     if (annotations.isEmpty()) {
                         val key = DeserializeCacheKey(name, simpleName, dimensions, isInstant, isPrimitive, IdentityKey(finder))
                         return deserializeAnnotatedCache.computeIfAbsent(key) {
-                            LazyAnnotatedClass(name, dimensions, isInstant, isPrimitive, classGetter, emptyList(), name, simpleName)
+                            LazyAnnotatedClass(name, dimensions, isInstant, isPrimitive, classGetter, emptyList(), name, simpleName).apply {
+                                ownerFinder = finder
+                            }
                         }
                     }
                     // 注解非空时不去重，因为同一类名在不同参数位置可能有不同注解
-                    return LazyAnnotatedClass(name, dimensions, isInstant, isPrimitive, classGetter, annotations, name, simpleName)
+                    return LazyAnnotatedClass(name, dimensions, isInstant, isPrimitive, classGetter, annotations, name, simpleName).apply {
+                        ownerFinder = finder
+                    }
                 }
                 else -> {
                     error("Unknown type: $type")
@@ -290,42 +355,96 @@ open class LazyClass internal constructor(
          */
         fun evict(classLoaders: Set<ClassLoader>) {
             if (classLoaders.isEmpty()) return
+            evict(EvictContext(classLoaders))
+        }
+
+        /**
+         * 使用共享 [EvictContext] 精确驱逐缓存条目，避免对共享 [ClassAnalyser.ClassFinder] 重复扫描。
+         */
+        fun evict(ctx: EvictContext) {
+            if (ctx.targetLoaders.isEmpty()) return
+            ClassAnalyser.ClassFinder.evict(ctx.targetLoaders)
             stringCache.removeIf { k, v ->
-                objectReferencesAnyLoader(k.finder.value, classLoaders) || v?.referencesAnyLoader(classLoaders) == true
+                ctx.matches(k.finder.value) || v?.resolvedInstanceReferencesAnyLoader(ctx.targetLoaders) == true
             }
             supplierCache.removeIf { k, v ->
-                objectReferencesAnyLoader(k.getter.value, classLoaders) || v?.referencesAnyLoader(classLoaders) == true
+                ctx.matches(k.getter.value) || v?.resolvedInstanceReferencesAnyLoader(ctx.targetLoaders) == true
             }
             deserializeCache.removeIf { k, v ->
-                objectReferencesAnyLoader(k.finder.value, classLoaders) || v?.referencesAnyLoader(classLoaders) == true
+                ctx.matches(k.finder.value) || v?.resolvedInstanceReferencesAnyLoader(ctx.targetLoaders) == true
             }
             deserializeAnnotatedCache.removeIf { k, v ->
-                objectReferencesAnyLoader(k.finder.value, classLoaders) || v?.referencesAnyLoader(classLoaders) == true
+                ctx.matches(k.finder.value) || v?.resolvedInstanceReferencesAnyLoader(ctx.targetLoaders) == true
             }
         }
 
         internal fun objectReferencesAnyLoader(obj: Any?, targetLoaders: Set<ClassLoader>, depth: Int = 0): Boolean {
-            if (obj == null || depth > 3) return false
-            if (obj is ClassLoader) return obj in targetLoaders
-            if (obj is Class<*>) return obj.classLoader in targetLoaders
-            if (obj is String || obj is Number || obj is Boolean || obj is Char) return false
-            if (obj.javaClass.classLoader in targetLoaders) return true
-            var c: Class<*>? = obj.javaClass
-            while (c != null && c != Any::class.java) {
-                for (f in c.declaredFields) {
-                    if (Modifier.isStatic(f.modifiers) || f.type.isPrimitive) continue
-                    try {
-                        f.isAccessible = true
-                        val fv = f.get(obj) ?: continue
-                        if (fv !== obj && objectReferencesAnyLoader(fv, targetLoaders, depth + 1)) {
-                            return true
-                        }
-                    } catch (_: Throwable) {
-                    }
+            if (targetLoaders.isEmpty()) return false
+            return EvictContext(targetLoaders).matches(obj, depth)
+        }
+
+        /** JDK 9+ 无异常授权句柄；JDK 8 回退 setAccessible(true)。 */
+        private val trySetAccessibleHandle: MethodHandle? = try {
+            MethodHandles.publicLookup().findVirtual(
+                AccessibleObject::class.java,
+                "trySetAccessible",
+                MethodType.methodType(Boolean::class.javaPrimitiveType)
+            )
+        } catch (_: Throwable) {
+            null
+        }
+
+        private fun tryMakeAccessible(field: Field): Boolean {
+            val handle = trySetAccessibleHandle
+            if (handle != null) {
+                return try {
+                    handle.invoke(field) as Boolean
+                } catch (_: Throwable) {
+                    false
                 }
-                c = c.superclass
             }
-            return false
+            return try {
+                field.isAccessible = true
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        private fun isImmutableLeafType(type: Class<*>): Boolean {
+            return type == String::class.java ||
+                type == java.lang.Boolean::class.java ||
+                type == java.lang.Character::class.java ||
+                Number::class.java.isAssignableFrom(type) ||
+                type.isEnum ||
+                type == File::class.java ||
+                type == URL::class.java ||
+                type == URI::class.java ||
+                type == UUID::class.java ||
+                type == Pattern::class.java
+        }
+
+        /**
+         * 每个类仅收集并授权一次可扫描实例字段（随 ClassLoader 卸载自动 GC）：
+         * - 遇 Bootstrap ClassLoader 加载的 JDK 内部类立即停止向上遍历，避免无意义探测 JDK 私有字段；
+         * - 预过滤 static / primitive / 不可变值类型字段；
+         * - 经 [trySetAccessibleHandle] 零异常授权，杜绝 JDK 17/21 模块隔离下 InaccessibleObjectException 堆栈风暴。
+         */
+        internal val inspectableFieldsCache = object : ClassValue<Array<Field>>() {
+            override fun computeValue(type: Class<*>): Array<Field> {
+                val result = ArrayList<Field>()
+                var c: Class<*>? = type
+                while (c != null && c != Any::class.java && c.classLoader != null) {
+                    for (f in c.declaredFields) {
+                        if (Modifier.isStatic(f.modifiers) || f.type.isPrimitive || isImmutableLeafType(f.type)) continue
+                        if (tryMakeAccessible(f)) {
+                            result.add(f)
+                        }
+                    }
+                    c = c.superclass
+                }
+                return result.toTypedArray()
+            }
         }
 
         private class IdentityKey<T : Any>(val value: T) {
@@ -337,6 +456,91 @@ open class LazyClass internal constructor(
             override fun hashCode(): Int {
                 return System.identityHashCode(value)
             }
+        }
+    }
+
+    /**
+     * 单次驱逐会话上下文：在全部缓存表之间共享深度感知记忆化结果，
+     * 确保共享的 [ClassAnalyser.ClassFinder] / lambda / 包装对象最多扫描一次。
+     */
+    @Internal
+    class EvictContext(val targetLoaders: Set<ClassLoader>) {
+
+        // -1: 已确认命中；-2: 当前调用栈正在访问（防环路）；>=0: 已确认未命中时的最小扫描深度
+        private val memo = IdentityHashMap<Any, Byte>()
+
+        fun matches(obj: Any?, depth: Int = 0): Boolean {
+            if (obj == null || depth > MAX_DEPTH) return false
+            if (obj is ClassLoader) return obj in targetLoaders
+            if (obj is Class<*>) return obj.classLoader in targetLoaders
+            if (obj is ClassAnalyser.ClassLoaderBound) {
+                val cl = obj.boundClassLoader
+                return cl != null && cl in targetLoaders
+            }
+            if (obj is String || obj is Number || obj is Boolean || obj is Char || obj is Enum<*>) return false
+            val clazz = obj.javaClass
+            if (clazz.classLoader in targetLoaders) return true
+
+            val cached = memo[obj]
+            if (cached != null) {
+                if (cached == STATE_TRUE) return true
+                if (cached == STATE_VISITING) return false
+                if (depth >= cached.toInt()) return false
+            }
+
+            // 常见 JDK 包装容器走公开 API 直读，避免反射触碰 JDK 私有字段
+            if (obj is Reference<*>) {
+                memo[obj] = STATE_VISITING
+                val hit = matches(obj.get(), depth + 1)
+                memo[obj] = if (hit) STATE_TRUE else depth.toByte()
+                return hit
+            }
+            if (obj is AtomicReference<*>) {
+                memo[obj] = STATE_VISITING
+                val hit = matches(obj.get(), depth + 1)
+                memo[obj] = if (hit) STATE_TRUE else depth.toByte()
+                return hit
+            }
+            if (obj is Array<*>) {
+                memo[obj] = STATE_VISITING
+                var hit = false
+                for (el in obj) {
+                    if (el != null && matches(el, depth + 1)) {
+                        hit = true
+                        break
+                    }
+                }
+                memo[obj] = if (hit) STATE_TRUE else depth.toByte()
+                return hit
+            }
+            // Bootstrap ClassLoader 加载的 JDK 内部类不递归反射私有字段
+            if (clazz.classLoader == null) {
+                memo[obj] = 0
+                return false
+            }
+
+            memo[obj] = STATE_VISITING
+            var hit = false
+            val fields = inspectableFieldsCache.get(clazz)
+            for (f in fields) {
+                val fv = try {
+                    f.get(obj)
+                } catch (_: Throwable) {
+                    null
+                } ?: continue
+                if (fv !== obj && matches(fv, depth + 1)) {
+                    hit = true
+                    break
+                }
+            }
+            memo[obj] = if (hit) STATE_TRUE else depth.toByte()
+            return hit
+        }
+
+        companion object {
+            private const val MAX_DEPTH = 3
+            private const val STATE_TRUE: Byte = -1
+            private const val STATE_VISITING: Byte = -2
         }
     }
 }

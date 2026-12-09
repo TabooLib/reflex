@@ -81,7 +81,9 @@ open class LazyAnnotatedClass internal constructor(
                 isPrimitive,
                 classGetter = { finder.findClass(source.replace('/', '.')) },
                 annotations
-            )
+            ).apply {
+                ownerFinder = finder
+            }
         }
 
         fun of(source: String, getter: Supplier<Class<*>?>, annotations: List<ClassAnnotation>): LazyAnnotatedClass {

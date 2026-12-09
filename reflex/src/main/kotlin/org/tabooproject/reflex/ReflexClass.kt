@@ -426,18 +426,23 @@ class ReflexClass(val structure: ClassStructure, val mode: AnalyseMode) : Binary
 
         internal fun evict(classLoaders: Set<ClassLoader>) {
             if (classLoaders.isEmpty()) return
-            reflexClassCache.removeIf { _, v -> v != null && matchesAnyLoader(v, classLoaders) }
+            evict(LazyClass.EvictContext(classLoaders))
+        }
+
+        internal fun evict(ctx: LazyClass.EvictContext) {
+            if (ctx.targetLoaders.isEmpty()) return
+            reflexClassCache.removeIf { _, v -> v != null && matchesAnyLoader(v, ctx) }
             for ((k, v) in reflexClassCacheMap.entries) {
-                if (matchesAnyLoader(v, classLoaders)) {
+                if (matchesAnyLoader(v, ctx)) {
                     reflexClassCacheMap.remove(k, v)
                 }
             }
         }
 
-        private fun matchesAnyLoader(rc: ReflexClass, classLoaders: Set<ClassLoader>): Boolean {
-            if (rc.structure.owner.referencesAnyLoader(classLoaders)) return true
+        private fun matchesAnyLoader(rc: ReflexClass, ctx: LazyClass.EvictContext): Boolean {
+            if (rc.structure.owner.referencesAnyLoader(ctx)) return true
             val inst = rc.singletonInstance
-            return inst != null && inst.javaClass.classLoader in classLoaders
+            return inst != null && inst.javaClass.classLoader in ctx.targetLoaders
         }
     }
 }
