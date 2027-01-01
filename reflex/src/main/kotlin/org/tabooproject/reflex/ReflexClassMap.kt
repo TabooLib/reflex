@@ -32,43 +32,34 @@ object ReflexClassMap {
      *   - [class binary data] × COUNT
      */
     fun serializeToBytes(map: Map<String, ReflexClass>): ByteArray {
-        // 第一步：序列化所有类数据，记录每个类的大小
-        val classDataList = map.map { (name, reflexClass) ->
+        val slices = LinkedHashMap<String, ByteArray>(map.size)
+        for ((name, reflexClass) in map) {
             val classWriter = BinaryWriter()
             classWriter.writeObj(reflexClass)
-            Triple(name, classWriter.toByteArray(), 0) // offset 稍后计算
+            slices[name] = classWriter.toByteArray()
         }
-        // 第二步：计算索引表大小和数据偏移量
-        val indexWriter = BinaryWriter()
-        classDataList.forEach { (name, _, _) ->
-            indexWriter.writeNullableString(name)
-            indexWriter.writeInt(0) // placeholder for offset
-            indexWriter.writeInt(0) // placeholder for size
-        }
-        val indexSize = indexWriter.size()
-        val headerSize = 4 + 4 // VERSION + COUNT
-        // 第三步：计算每个类的实际偏移量
-        var currentOffset = headerSize + indexSize
-        val classDataWithOffset = classDataList.map { (name, data, _) ->
-            val offset = currentOffset
-            currentOffset += data.size
-            Triple(name, data, offset)
-        }
+        return encodeSlices(slices)
+    }
 
-        // 第四步：写入最终数据
+    /** 将 `(类名 -> 已编码类字节)` 直接写入 V1 延迟加载格式，供增量缓存复用已有字节切片。 */
+    fun encodeSlices(slices: Map<String, ByteArray>): ByteArray {
+        val indexWriter = BinaryWriter()
+        slices.keys.forEach { name ->
+            indexWriter.writeNullableString(name)
+            indexWriter.writeInt(0)
+            indexWriter.writeInt(0)
+        }
+        var currentOffset = 8 + indexWriter.size()
         val writer = BinaryWriter()
         writer.writeInt(VERSION)
-        writer.writeInt(map.size)
-        // 写入索引表
-        classDataWithOffset.forEach { (name, data, offset) ->
+        writer.writeInt(slices.size)
+        slices.forEach { (name, data) ->
             writer.writeNullableString(name)
-            writer.writeInt(offset)
+            writer.writeInt(currentOffset)
             writer.writeInt(data.size)
+            currentOffset += data.size
         }
-        // 写入数据区
-        classDataWithOffset.forEach { (_, data, _) ->
-            writer.writeBytes(data)
-        }
+        slices.values.forEach(writer::writeBytes)
         return writer.toByteArray()
     }
 
